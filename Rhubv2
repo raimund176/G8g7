@@ -1,0 +1,887 @@
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+-- Detecção de dispositivo
+local isMobile = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+local guiScale = isMobile and 0.7 or 1
+
+local aimFOV = 70
+local aimSmooth = 1.0
+local predictionTime = 0.5
+local espMaxDistance = 5000
+
+local espEnabled = false
+local aimbotEnabled = false
+local wallCheckEnabled = false
+local aimlockMode = false
+local teamCheckEnabled = false
+local fovVisible = false
+local predictionEnabled = false
+local showNames = false
+local showHealth = false
+local showDistance = false
+local showBoxes = true
+local showHealthBar = true
+
+local GUIElements = {}
+local espBoxes = {}
+local espHealthBars = {}
+local espDistanceLabels = {}
+local espNameLabels = {}
+local predictionDots = {}
+
+local function createBox(color)
+    local box = Drawing.new("Square")
+    box.Color = color
+    box.Thickness = 2
+    box.Filled = false
+    box.Visible = false
+    return box
+end
+
+local function createLine(color)
+    local line = Drawing.new("Line")
+    line.Color = color
+    line.Thickness = 3
+    line.Visible = false
+    return line
+end
+
+local function createText(color, size)
+    local text = Drawing.new("Text")
+    text.Color = color
+    text.Size = size or 14
+    text.Center = true
+    text.Outline = true
+    text.Visible = false
+    return text
+end
+
+local function createCircle(color)
+    local circle = Drawing.new("Circle")
+    circle.Color = color
+    circle.Thickness = 2
+    circle.NumSides = 30
+    circle.Visible = false
+    return circle
+end
+
+local fovCircle = createCircle(Color3.fromRGB(0, 255, 0))
+fovCircle.Radius = aimFOV
+fovCircle.Visible = false
+
+local function updateFOVPosition()
+    fovCircle.Position = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+end
+
+local function disableCameraControlMobile()
+    if UserInputService.TouchEnabled and not UserInputService.MouseEnabled then
+        ContextActionService:BindActionAtPriority("DisableCamControl", function() return Enum.ContextActionResult.Sink end,
+            false, Enum.ContextActionPriority.High.Value, Enum.UserInputType.Touch)
+    end
+end
+
+local function enableCameraControlMobile()
+    if UserInputService.TouchEnabled and not UserInputService.MouseEnabled then
+        ContextActionService:UnbindAction("DisableCamControl")
+    end
+end
+
+local function getPredictedPosition(part)
+    if not part then return nil end
+    if not predictionEnabled then 
+        return part.Position 
+    end
+    local velocity = part.AssemblyLinearVelocity
+    if velocity.Magnitude < 0.01 then
+        return part.Position
+    else
+        return part.Position + velocity * predictionTime
+    end
+end
+
+local function isVisible(targetPosition)
+    local origin = Camera.CFrame.Position
+    local direction = (targetPosition - origin)
+    local raycastParams = RaycastParams.new()
+    raycastParams.FilterDescendantsInstances = {LocalPlayer.Character}
+    raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
+    local raycastResult = workspace:Raycast(origin, direction, raycastParams)
+    if raycastResult then
+        local distanceToHit = (raycastResult.Position - origin).Magnitude
+        local distanceToTarget = (targetPosition - origin).Magnitude
+        return distanceToHit >= distanceToTarget - 0.5
+    else
+        return true
+    end
+end
+
+local function isValidTarget(player)
+    if not player.Character then return false end
+    local humanoid = player.Character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return false end
+    if teamCheckEnabled then
+        if player.Team == LocalPlayer.Team then return false end
+    end
+    return true
+end
+
+local function getClosestEnemy()
+    local closestDistance = math.huge
+    local target = nil
+    local centerScreen = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and isValidTarget(player) then
+            local char = player.Character
+            local head = char and char:FindFirstChild("Head")
+            if head then
+                local predictedPos = getPredictedPosition(head)
+                local passWallCheck = true
+                if not aimlockMode and wallCheckEnabled then
+                    passWallCheck = isVisible(predictedPos)
+                end
+                if passWallCheck then
+                    local screenPos, onScreen = Camera:WorldToViewportPoint(predictedPos)
+                    if onScreen then
+                        local dist = (Vector2.new(screenPos.X, screenPos.Y) - centerScreen).Magnitude
+                        if dist < aimFOV and dist < closestDistance then
+                            closestDistance = dist
+                            target = head
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return target
+end
+
+local function updateESP()
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            if not espBoxes[player] then
+                espBoxes[player] = createBox(Color3.fromRGB(255, 0, 0))
+            end
+            
+            if not espHealthBars[player] then
+                espHealthBars[player] = {
+                    background = createLine(Color3.fromRGB(50, 50, 50)),
+                    foreground = createLine(Color3.fromRGB(0, 255, 0))
+                }
+            end
+            
+            if not espDistanceLabels[player] then
+                espDistanceLabels[player] = createText(Color3.fromRGB(255, 255, 255), 13)
+            end
+            
+            if not espNameLabels[player] then
+                espNameLabels[player] = createText(Color3.fromRGB(255, 255, 255), 13)
+            end
+
+            local box = espBoxes[player]
+            local healthBar = espHealthBars[player]
+            local distanceLabel = espDistanceLabels[player]
+            local nameLabel = espNameLabels[player]
+            
+            if espEnabled and player.Character then
+                local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+                local head = player.Character:FindFirstChild("Head")
+                local humanoid = player.Character:FindFirstChildOfClass("Humanoid")
+
+                if hrp and head and humanoid and humanoid.Health > 0 then
+                    local distance = (hrp.Position - Camera.CFrame.Position).Magnitude
+                    
+                    if distance <= espMaxDistance then
+                        local screenPos, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+                        
+                        if onScreen then
+                            local scaleFactor = 1000 / distance
+                            local width = math.clamp(scaleFactor * 4, 40, 200)
+                            local height = math.clamp(scaleFactor * 6, 60, 300)
+
+                            if showBoxes then
+                                box.Size = Vector2.new(width, height)
+                                box.Position = Vector2.new(screenPos.X - width/2, screenPos.Y - height/2)
+                                
+                                if teamCheckEnabled and player.Team == LocalPlayer.Team then
+                                    box.Color = Color3.fromRGB(0, 255, 0)
+                                else
+                                    box.Color = Color3.fromRGB(255, 0, 0)
+                                end
+                                
+                                box.Visible = true
+                            else
+                                box.Visible = false
+                            end
+                            
+                            if showHealthBar then
+                                local healthPercentage = humanoid.Health / humanoid.MaxHealth
+                                local barHeight = height
+                                local barX = screenPos.X - width/2 - 7
+                                local barY = screenPos.Y - height/2
+                                
+                                healthBar.background.From = Vector2.new(barX, barY)
+                                healthBar.background.To = Vector2.new(barX, barY + barHeight)
+                                healthBar.background.Visible = true
+                                
+                                local healthColor
+                                if healthPercentage > 0.6 then
+                                    healthColor = Color3.fromRGB(0, 255, 0)
+                                elseif healthPercentage > 0.3 then
+                                    healthColor = Color3.fromRGB(255, 255, 0)
+                                else
+                                    healthColor = Color3.fromRGB(255, 0, 0)
+                                end
+                                
+                                healthBar.foreground.Color = healthColor
+                                healthBar.foreground.From = Vector2.new(barX, barY + barHeight)
+                                healthBar.foreground.To = Vector2.new(barX, barY + barHeight - (barHeight * healthPercentage))
+                                healthBar.foreground.Visible = true
+                            else
+                                healthBar.background.Visible = false
+                                healthBar.foreground.Visible = false
+                            end
+                            
+                            if showDistance then
+                                distanceLabel.Text = string.format("%dm", math.floor(distance))
+                                distanceLabel.Position = Vector2.new(screenPos.X, screenPos.Y + height/2 + 10)
+                                distanceLabel.Visible = true
+                            else
+                                distanceLabel.Visible = false
+                            end
+                            
+                            if showNames then
+                                nameLabel.Text = player.Name
+                                nameLabel.Position = Vector2.new(screenPos.X, screenPos.Y - height/2 - 15)
+                                nameLabel.Visible = true
+                            else
+                                nameLabel.Visible = false
+                            end
+                        else
+                            box.Visible = false
+                            healthBar.background.Visible = false
+                            healthBar.foreground.Visible = false
+                            distanceLabel.Visible = false
+                            nameLabel.Visible = false
+                        end
+                    else
+                        box.Visible = false
+                        healthBar.background.Visible = false
+                        healthBar.foreground.Visible = false
+                        distanceLabel.Visible = false
+                        nameLabel.Visible = false
+                    end
+                else
+                    box.Visible = false
+                    healthBar.background.Visible = false
+                    healthBar.foreground.Visible = false
+                    distanceLabel.Visible = false
+                    nameLabel.Visible = false
+                end
+            else
+                box.Visible = false
+                healthBar.background.Visible = false
+                healthBar.foreground.Visible = false
+                distanceLabel.Visible = false
+                nameLabel.Visible = false
+            end
+        end
+    end
+end
+
+local function updatePrediction()
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            if not predictionDots[player] then
+                predictionDots[player] = createCircle(Color3.fromRGB(255, 255, 0))
+                predictionDots[player].Radius = 8
+                predictionDots[player].Filled = true
+                predictionDots[player].NumSides = 30
+                predictionDots[player].Thickness = 2
+            end
+
+            local dot = predictionDots[player]
+            
+            if predictionEnabled and player.Character then
+                local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+                local head = player.Character:FindFirstChild("Head")
+                local humanoid = player.Character:FindFirstChildOfClass("Humanoid")
+
+                if hrp and head and humanoid and humanoid.Health > 0 then
+                    local velocity = hrp.AssemblyLinearVelocity
+                    
+                    -- Mostrar ponto de predição mesmo para movimentos lentos
+                    if velocity.Magnitude > 1 then
+                        local predictedPos = head.Position + velocity * predictionTime
+                        local screenPos, onScreen = Camera:WorldToViewportPoint(predictedPos)
+                        
+                        if onScreen then
+                            dot.Position = Vector2.new(screenPos.X, screenPos.Y)
+                            
+                            local speed = velocity.Magnitude
+                            if speed > 50 then
+                                dot.Color = Color3.fromRGB(255, 0, 0)
+                                dot.Radius = 10
+                            elseif speed > 25 then
+                                dot.Color = Color3.fromRGB(255, 165, 0)
+                                dot.Radius = 9
+                            else
+                                dot.Color = Color3.fromRGB(255, 255, 0)
+                                dot.Radius = 8
+                            end
+                            
+                            dot.Visible = true
+                        else
+                            dot.Visible = false
+                        end
+                    else
+                        dot.Visible = false
+                    end
+                else
+                    dot.Visible = false
+                end
+            else
+                dot.Visible = false
+            end
+        end
+    end
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    if espBoxes[player] then
+        espBoxes[player]:Remove()
+        espBoxes[player] = nil
+    end
+    if espHealthBars[player] then
+        espHealthBars[player].background:Remove()
+        espHealthBars[player].foreground:Remove()
+        espHealthBars[player] = nil
+    end
+    if espDistanceLabels[player] then
+        espDistanceLabels[player]:Remove()
+        espDistanceLabels[player] = nil
+    end
+    if espNameLabels[player] then
+        espNameLabels[player]:Remove()
+        espNameLabels[player] = nil
+    end
+    if predictionDots[player] then
+        predictionDots[player]:Remove()
+        predictionDots[player] = nil
+    end
+end)
+
+RunService.RenderStepped:Connect(function()
+    updateFOVPosition()
+    updateESP()
+    updatePrediction()
+    
+    if fovVisible and fovCircle then
+        fovCircle.Visible = true
+    elseif fovCircle then
+        fovCircle.Visible = false
+    end
+    
+    if not (aimbotEnabled or aimlockMode) then
+        enableCameraControlMobile()
+        return
+    end
+
+    local targetHead = getClosestEnemy()
+    
+    if targetHead then
+        local camPos = Camera.CFrame.Position
+        local targetPosition
+        
+        if aimlockMode then
+            targetPosition = targetHead.Position
+        elseif aimbotEnabled then
+            targetPosition = getPredictedPosition(targetHead)
+        end
+
+        if targetPosition then
+            local targetCFrame = CFrame.new(camPos, targetPosition)
+            
+            if aimbotEnabled and not aimlockMode then
+                Camera.CFrame = Camera.CFrame:Lerp(targetCFrame, aimSmooth)
+            elseif aimlockMode then
+                Camera.CFrame = targetCFrame
+                disableCameraControlMobile()
+            end
+        end
+    else
+        enableCameraControlMobile()
+    end
+end)
+
+-- FUNÇÃO PARA CRIAR CHECKBOX (DEFINIDA ANTES DE USAR)
+local function createCheckbox(parent, text, position, callback)
+    local container = Instance.new("Frame")
+    container.Size = UDim2.new(0, 200 * guiScale, 0, 30 * guiScale)
+    container.Position = position
+    container.BackgroundTransparency = 1
+    container.Parent = parent
+    
+    local checkbox = Instance.new("TextButton")
+    checkbox.Size = UDim2.new(0, 20 * guiScale, 0, 20 * guiScale)
+    checkbox.Position = UDim2.new(0, 0, 0, 5 * guiScale)
+    checkbox.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    checkbox.BorderSizePixel = 0
+    checkbox.Text = ""
+    checkbox.Parent = container
+    
+    local checkCorner = Instance.new("UICorner")
+    checkCorner.CornerRadius = UDim.new(0, 4)
+    checkCorner.Parent = checkbox
+    
+    local checkmark = Instance.new("TextLabel")
+    checkmark.Size = UDim2.new(1, 0, 1, 0)
+    checkmark.BackgroundTransparency = 1
+    checkmark.Text = "✓"
+    checkmark.TextColor3 = Color3.fromRGB(0, 255, 255)
+    checkmark.Font = Enum.Font.GothamBold
+    checkmark.TextSize = 16 * guiScale
+    checkmark.Visible = false
+    checkmark.Parent = checkbox
+    
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -30 * guiScale, 1, 0)
+    label.Position = UDim2.new(0, 30 * guiScale, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = Color3.new(1, 1, 1)
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 13 * guiScale
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = container
+    
+    local isChecked = false
+    checkbox.MouseButton1Click:Connect(function()
+        isChecked = not isChecked
+        checkmark.Visible = isChecked
+        checkbox.BackgroundColor3 = isChecked and Color3.fromRGB(0, 180, 200) or Color3.fromRGB(60, 60, 70)
+        if callback then callback(isChecked) end
+    end)
+    
+    return checkbox, checkmark
+end
+
+function createGUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "ModernCheatGUI"
+    screenGui.ResetOnSpawn = false
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+    -- TELA DE CARREGAMENTO
+    local loadingFrame = Instance.new("Frame")
+    loadingFrame.Size = UDim2.new(1, 0, 1, 0)
+    loadingFrame.Position = UDim2.new(0, 0, 0, 0)
+    loadingFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 25)
+    loadingFrame.BorderSizePixel = 0
+    loadingFrame.ZIndex = 999
+    loadingFrame.Parent = screenGui
+
+    local loadingTitle = Instance.new("TextLabel")
+    loadingTitle.Size = UDim2.new(0, 400, 0, 60)
+    loadingTitle.Position = UDim2.new(0.5, -200, 0.4, 0)
+    loadingTitle.BackgroundTransparency = 1
+    loadingTitle.Text = "🎮 Inicializando Sistema..."
+    loadingTitle.TextColor3 = Color3.fromRGB(0, 180, 200)
+    loadingTitle.Font = Enum.Font.GothamBold
+    loadingTitle.TextSize = 28
+    loadingTitle.Parent = loadingFrame
+
+    local deviceLabel = Instance.new("TextLabel")
+    deviceLabel.Size = UDim2.new(0, 400, 0, 40)
+    deviceLabel.Position = UDim2.new(0.5, -200, 0.5, 0)
+    deviceLabel.BackgroundTransparency = 1
+    deviceLabel.Text = isMobile and "📱 Dispositivo: MOBILE" or "💻 Dispositivo: PC"
+    deviceLabel.TextColor3 = Color3.new(1, 1, 1)
+    deviceLabel.Font = Enum.Font.Gotham
+    deviceLabel.TextSize = 20
+    deviceLabel.Parent = loadingFrame
+
+    local loadingBar = Instance.new("Frame")
+    loadingBar.Size = UDim2.new(0, 0, 0, 6)
+    loadingBar.Position = UDim2.new(0.5, -200, 0.6, 0)
+    loadingBar.BackgroundColor3 = Color3.fromRGB(0, 180, 200)
+    loadingBar.BorderSizePixel = 0
+    loadingBar.Parent = loadingFrame
+
+    local barCorner = Instance.new("UICorner")
+    barCorner.CornerRadius = UDim.new(0, 3)
+    barCorner.Parent = loadingBar
+
+    task.spawn(function()
+        for i = 0, 100, 2 do
+            loadingBar:TweenSize(UDim2.new(0, (400 * i / 100), 0, 6), Enum.EasingDirection.Out, Enum.EasingStyle.Quad, 0.05, true)
+            task.wait(0.02)
+        end
+        task.wait(0.5)
+        loadingFrame:Destroy()
+    end)
+
+    local toggleButton = Instance.new("TextButton")
+    toggleButton.Size = UDim2.new(0, 80, 0, 35)
+    toggleButton.Position = UDim2.new(0.5, -40, 0, 10)
+    toggleButton.AnchorPoint = Vector2.new(0.5, 0)
+    toggleButton.BackgroundColor3 = Color3.fromRGB(0, 180, 200)
+    toggleButton.TextColor3 = Color3.new(1, 1, 1)
+    toggleButton.Text = "MENU"
+    toggleButton.Font = Enum.Font.GothamBold
+    toggleButton.TextSize = 14
+    toggleButton.BorderSizePixel = 0
+    toggleButton.Active = true
+    toggleButton.Draggable = true
+    toggleButton.Parent = screenGui
+
+    local toggleCorner = Instance.new("UICorner")
+    toggleCorner.CornerRadius = UDim.new(0, 6)
+    toggleCorner.Parent = toggleButton
+
+    local baseWidth = 700 * guiScale
+    local baseHeight = 450 * guiScale
+    
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Size = UDim2.new(0, baseWidth, 0, baseHeight)
+    mainFrame.Position = UDim2.new(0.5, -baseWidth/2, 0.5, -baseHeight/2)
+    mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+    mainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Visible = false
+    mainFrame.Active = true
+    mainFrame.Draggable = true
+    mainFrame.Parent = screenGui
+
+    local mainCorner = Instance.new("UICorner")
+    mainCorner.CornerRadius = UDim.new(0, 8)
+    mainCorner.Parent = mainFrame
+
+    local tabButtons = {}
+    local tabFrames = {}
+    local tabNames = {"Main", "3D Radar", "2D Radar", "Aimbot"}
+    
+    local tabWidth = 170 * guiScale
+    local tabHeight = 40 * guiScale
+    local tabSpacing = 175 * guiScale
+    
+    for i, tabName in ipairs(tabNames) do
+        local tabButton = Instance.new("TextButton")
+        tabButton.Size = UDim2.new(0, tabWidth, 0, tabHeight)
+        tabButton.Position = UDim2.new(0, 10 * guiScale + (i-1)*tabSpacing, 0, 10 * guiScale)
+        tabButton.BackgroundColor3 = i == 1 and Color3.fromRGB(0, 180, 200) or Color3.fromRGB(60, 60, 70)
+        tabButton.TextColor3 = Color3.new(1, 1, 1)
+        tabButton.Text = tabName
+        tabButton.Font = Enum.Font.GothamBold
+        tabButton.TextSize = 14 * guiScale
+        tabButton.BorderSizePixel = 0
+        tabButton.Parent = mainFrame
+        
+        local tabCorner = Instance.new("UICorner")
+        tabCorner.CornerRadius = UDim.new(0, 6)
+        tabCorner.Parent = tabButton
+        
+        tabButtons[i] = tabButton
+        
+        local tabFrame = Instance.new("Frame")
+        tabFrame.Size = UDim2.new(1, -20 * guiScale, 1, -70 * guiScale)
+        tabFrame.Position = UDim2.new(0, 10 * guiScale, 0, 60 * guiScale)
+        tabFrame.BackgroundTransparency = 1
+        tabFrame.Visible = i == 1
+        tabFrame.Parent = mainFrame
+        
+        tabFrames[i] = tabFrame
+    end
+
+    local function switchTab(index)
+        for i, btn in ipairs(tabButtons) do
+            if i == index then
+                btn.BackgroundColor3 = Color3.fromRGB(0, 180, 200)
+                tabFrames[i].Visible = true
+            else
+                btn.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+                tabFrames[i].Visible = false
+            end
+        end
+    end
+
+    for i, btn in ipairs(tabButtons) do
+        btn.MouseButton1Click:Connect(function()
+            switchTab(i)
+        end)
+    end
+
+    -- ABA MAIN (AIMBOT)
+    local mainTab = tabFrames[1]
+    
+    -- BOTÃO PRINCIPAL DE ATIVAR AIMBOT (MAIOR E DESTACADO)
+    local aimbotToggleButton = Instance.new("TextButton")
+    aimbotToggleButton.Size = UDim2.new(0, 300 * guiScale, 0, 50 * guiScale)
+    aimbotToggleButton.Position = UDim2.new(0, 20 * guiScale, 0, 10 * guiScale)
+    aimbotToggleButton.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+    aimbotToggleButton.TextColor3 = Color3.new(1, 1, 1)
+    aimbotToggleButton.Text = "🔴 AIMBOT: DESATIVADO"
+    aimbotToggleButton.Font = Enum.Font.GothamBold
+    aimbotToggleButton.TextSize = 18 * guiScale
+    aimbotToggleButton.BorderSizePixel = 0
+    aimbotToggleButton.Parent = mainTab
+    
+    local aimbotToggleCorner = Instance.new("UICorner")
+    aimbotToggleCorner.CornerRadius = UDim.new(0, 8)
+    aimbotToggleCorner.Parent = aimbotToggleButton
+    
+    aimbotToggleButton.MouseButton1Click:Connect(function()
+        aimbotEnabled = not aimbotEnabled
+        if aimbotEnabled then
+            aimbotToggleButton.BackgroundColor3 = Color3.fromRGB(0, 180, 0)
+            aimbotToggleButton.Text = "🟢 AIMBOT: ATIVADO"
+        else
+            aimbotToggleButton.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+            aimbotToggleButton.Text = "🔴 AIMBOT: DESATIVADO"
+        end
+    end)
+    
+    -- LINHA SEPARADORA
+    local mainSeparator = Instance.new("Frame")
+    mainSeparator.Size = UDim2.new(1, -40 * guiScale, 0, 2 * guiScale)
+    mainSeparator.Position = UDim2.new(0, 20 * guiScale, 0, 75 * guiScale)
+    mainSeparator.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    mainSeparator.BorderSizePixel = 0
+    mainSeparator.Parent = mainTab
+    
+    -- OPÇÕES DE AIMBOT
+    createCheckbox(mainTab, "Wall Check", UDim2.new(0, 20, 0, 90), function(val) wallCheckEnabled = val end)
+    createCheckbox(mainTab, "Aimlock", UDim2.new(0, 20, 0, 130), function(val) aimlockMode = val end)
+    createCheckbox(mainTab, "Team Check", UDim2.new(0, 20, 0, 170), function(val) teamCheckEnabled = val end)
+    createCheckbox(mainTab, "FOV Visible", UDim2.new(0, 250, 0, 90), function(val) 
+        fovVisible = val
+        fovCircle.Visible = val
+    end)
+    createCheckbox(mainTab, "Prediction", UDim2.new(0, 250, 0, 130), function(val) predictionEnabled = val end)
+    
+    -- INFO SOBRE PREDIÇÃO
+    local predictionInfo = Instance.new("TextLabel")
+    predictionInfo.Size = UDim2.new(0, 200 * guiScale, 0, 60 * guiScale)
+    predictionInfo.Position = UDim2.new(0, 250 * guiScale, 0, 170 * guiScale)
+    predictionInfo.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+    predictionInfo.TextColor3 = Color3.fromRGB(255, 255, 0)
+    predictionInfo.Text = "⚠️ Pontos amarelos/\nlaranjas/vermelhos\nmostram onde o inimigo\nestará"
+    predictionInfo.Font = Enum.Font.Gotham
+    predictionInfo.TextSize = 11 * guiScale
+    predictionInfo.TextWrapped = true
+    predictionInfo.Parent = mainTab
+    
+    local predInfoCorner = Instance.new("UICorner")
+    predInfoCorner.CornerRadius = UDim.new(0, 6)
+    predInfoCorner.Parent = predictionInfo
+    
+    createCheckbox(mainTab, "Wall Check", UDim2.new(0, 20, 0, 50), function(val) wallCheckEnabled = val end)
+    createCheckbox(mainTab, "Aimlock", UDim2.new(0, 20, 0, 90), function(val) aimlockMode = val end)
+    createCheckbox(mainTab, "Team Check", UDim2.new(0, 20, 0, 130), function(val) teamCheckEnabled = val end)
+    createCheckbox(mainTab, "FOV Visible", UDim2.new(0, 20, 0, 170), function(val) 
+        fovVisible = val
+        fovCircle.Visible = val
+    end)
+    createCheckbox(mainTab, "Prediction", UDim2.new(0, 20, 0, 210), function(val) predictionEnabled = val end)
+    
+    -- FOV Control
+    local fovLabel = Instance.new("TextLabel")
+    fovLabel.Size = UDim2.new(0, 150, 0, 20)
+    fovLabel.Position = UDim2.new(0, 20, 0, 280)
+    fovLabel.BackgroundTransparency = 1
+    fovLabel.Text = "FOV: " .. aimFOV
+    fovLabel.TextColor3 = Color3.new(0.8, 0.8, 0.8)
+    fovLabel.Font = Enum.Font.Gotham
+    fovLabel.TextSize = 12
+    fovLabel.TextXAlignment = Enum.TextXAlignment.Left
+    fovLabel.Parent = mainTab
+    
+    local fovMinus = Instance.new("TextButton")
+    fovMinus.Size = UDim2.new(0, 30, 0, 25)
+    fovMinus.Position = UDim2.new(0, 180, 0, 275)
+    fovMinus.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+    fovMinus.TextColor3 = Color3.new(1, 1, 1)
+    fovMinus.Text = "-"
+    fovMinus.Font = Enum.Font.GothamBold
+    fovMinus.TextSize = 16
+    fovMinus.BorderSizePixel = 0
+    fovMinus.Parent = mainTab
+    
+    local minusCorner = Instance.new("UICorner")
+    minusCorner.CornerRadius = UDim.new(0, 4)
+    minusCorner.Parent = fovMinus
+    
+    local fovPlus = Instance.new("TextButton")
+    fovPlus.Size = UDim2.new(0, 30, 0, 25)
+    fovPlus.Position = UDim2.new(0, 215, 0, 275)
+    fovPlus.BackgroundColor3 = Color3.fromRGB(0, 180, 0)
+    fovPlus.TextColor3 = Color3.new(1, 1, 1)
+    fovPlus.Text = "+"
+    fovPlus.Font = Enum.Font.GothamBold
+    fovPlus.TextSize = 16
+    fovPlus.BorderSizePixel = 0
+    fovPlus.Parent = mainTab
+    
+    local plusCorner = Instance.new("UICorner")
+    plusCorner.CornerRadius = UDim.new(0, 4)
+    plusCorner.Parent = fovPlus
+    
+    fovMinus.MouseButton1Click:Connect(function()
+        aimFOV = math.clamp(aimFOV - 5, 10, 180)
+        fovCircle.Radius = aimFOV
+        fovLabel.Text = "FOV: " .. aimFOV
+    end)
+    
+    fovPlus.MouseButton1Click:Connect(function()
+        aimFOV = math.clamp(aimFOV + 5, 10, 180)
+        fovCircle.Radius = aimFOV
+        fovLabel.Text = "FOV: " .. aimFOV
+    end)
+
+    -- ABA 3D RADAR (ESP)
+    local radarTab = tabFrames[2]
+    
+    -- BOTÃO PRINCIPAL DE ATIVAR ESP (MAIOR E DESTACADO)
+    local espToggleButton = Instance.new("TextButton")
+    espToggleButton.Size = UDim2.new(0, 300 * guiScale, 0, 50 * guiScale)
+    espToggleButton.Position = UDim2.new(0, 20 * guiScale, 0, 10 * guiScale)
+    espToggleButton.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+    espToggleButton.TextColor3 = Color3.new(1, 1, 1)
+    espToggleButton.Text = "🔴 ESP: DESATIVADO"
+    espToggleButton.Font = Enum.Font.GothamBold
+    espToggleButton.TextSize = 18 * guiScale
+    espToggleButton.BorderSizePixel = 0
+    espToggleButton.Parent = radarTab
+    
+    local espToggleCorner = Instance.new("UICorner")
+    espToggleCorner.CornerRadius = UDim.new(0, 8)
+    espToggleCorner.Parent = espToggleButton
+    
+    espToggleButton.MouseButton1Click:Connect(function()
+        espEnabled = not espEnabled
+        if espEnabled then
+            espToggleButton.BackgroundColor3 = Color3.fromRGB(0, 180, 0)
+            espToggleButton.Text = "🟢 ESP: ATIVADO"
+        else
+            espToggleButton.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+            espToggleButton.Text = "🔴 ESP: DESATIVADO"
+        end
+    end)
+    
+    -- LINHA SEPARADORA
+    local separator = Instance.new("Frame")
+    separator.Size = UDim2.new(1, -40 * guiScale, 0, 2 * guiScale)
+    separator.Position = UDim2.new(0, 20 * guiScale, 0, 75 * guiScale)
+    separator.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    separator.BorderSizePixel = 0
+    separator.Parent = radarTab
+    
+    -- OPÇÕES DE ESP
+    createCheckbox(radarTab, "Name", UDim2.new(0, 20, 0, 90), function(val) showNames = val end)
+    createCheckbox(radarTab, "Health", UDim2.new(0, 20, 0, 130), function(val) showHealth = val end)
+    createCheckbox(radarTab, "Distance", UDim2.new(0, 20, 0, 170), function(val) showDistance = val end)
+    createCheckbox(radarTab, "Bounding box", UDim2.new(0, 20, 0, 210), function(val) showBoxes = val end)
+    createCheckbox(radarTab, "Health bar", UDim2.new(0, 250, 0, 130), function(val) showHealthBar = val end)
+    
+    -- Distância slider
+    local distanceLabel = Instance.new("TextLabel")
+    distanceLabel.Size = UDim2.new(0, 200, 0, 20)
+    distanceLabel.Position = UDim2.new(0, 20, 0, 240)
+    distanceLabel.BackgroundTransparency = 1
+    distanceLabel.Text = "Players Distance: " .. espMaxDistance
+    distanceLabel.TextColor3 = Color3.new(0.8, 0.8, 0.8)
+    distanceLabel.Font = Enum.Font.Gotham
+    distanceLabel.TextSize = 12
+    distanceLabel.TextXAlignment = Enum.TextXAlignment.Left
+    distanceLabel.Parent = radarTab
+
+    -- ABA 2D RADAR
+    local radar2DTab = tabFrames[3]
+    
+    local comingSoonLabel = Instance.new("TextLabel")
+    comingSoonLabel.Size = UDim2.new(1, 0, 1, 0)
+    comingSoonLabel.BackgroundTransparency = 1
+    comingSoonLabel.Text = "🚧 Em Desenvolvimento 🚧"
+    comingSoonLabel.TextColor3 = Color3.fromRGB(0, 180, 200)
+    comingSoonLabel.Font = Enum.Font.GothamBold
+    comingSoonLabel.TextSize = 24
+    comingSoonLabel.Parent = radar2DTab
+
+    -- ABA AIMBOT INFO
+    local aimbotTab = tabFrames[4]
+    
+    local infoLabel = Instance.new("TextLabel")
+    infoLabel.Size = UDim2.new(1, -40, 0, 60)
+    infoLabel.Position = UDim2.new(0, 20, 0, 20)
+    infoLabel.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+    infoLabel.TextColor3 = Color3.new(0.9, 0.9, 0.9)
+    infoLabel.Text = "ℹ️ As configurações de Aimbot estão na aba 'Main'"
+    infoLabel.Font = Enum.Font.Gotham
+    infoLabel.TextSize = 14
+    infoLabel.TextWrapped = true
+    infoLabel.Parent = aimbotTab
+    
+    local infoCorner = Instance.new("UICorner")
+    infoCorner.CornerRadius = UDim.new(0, 6)
+    infoCorner.Parent = infoLabel
+
+    GUIElements.screenGui = screenGui
+    GUIElements.toggleButton = toggleButton
+    GUIElements.mainFrame = mainFrame
+
+    toggleButton.MouseButton1Click:Connect(function()
+        mainFrame.Visible = not mainFrame.Visible
+        toggleButton.BackgroundColor3 = mainFrame.Visible and Color3.fromRGB(200, 0, 0) or Color3.fromRGB(0, 180, 200)
+    end)
+end
+
+local function setupGuiVisibilityOnDeath()
+    local player = LocalPlayer
+    local function onCharacterAdded(char)
+        local humanoid = char:WaitForChild("Humanoid")
+
+        humanoid.Died:Connect(function()
+            if GUIElements.screenGui then
+                GUIElements.screenGui.Enabled = false
+            end
+        end)
+
+        task.wait(0.5)
+        if GUIElements.screenGui then
+            GUIElements.screenGui.Enabled = true
+        end
+    end
+
+    if player.Character then
+        onCharacterAdded(player.Character)
+    end
+    player.CharacterAdded:Connect(onCharacterAdded)
+end
+
+createGUI()
+setupGuiVisibilityOnDeath()
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+
+    if input.KeyCode == Enum.KeyCode.End then
+        if GUIElements.mainFrame then
+            GUIElements.mainFrame.Visible = not GUIElements.mainFrame.Visible
+        end
+    elseif input.KeyCode == Enum.KeyCode.F then
+        aimbotEnabled = not aimbotEnabled
+    elseif input.KeyCode == Enum.KeyCode.T then
+        espEnabled = not espEnabled
+    elseif input.KeyCode == Enum.KeyCode.Y then
+        wallCheckEnabled = not wallCheckEnabled
+    elseif input.KeyCode == Enum.KeyCode.P then
+        predictionEnabled = not predictionEnabled
+    end
+end)
